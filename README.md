@@ -57,6 +57,8 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 | --- | --- |
 | `src/main.rs` | 앱 시작, 창 열기 |
 | `scripts/bundle-macos.sh` | macOS `.app` 번들 만들기 |
+| `assets/icon.*` | 앱 아이콘 (`icon.svg` 원본, macOS `.icns`, Windows `.ico`) |
+| `build.rs` | Windows exe에 아이콘 넣기 |
 | `src/app.rs` | GPUI 화면, 키 바인딩, 목록 렌더링 |
 | `src/scan.rs` | 백그라운드 스캔(`ScanJob`)과 스캔 캐시(`ScanCache`) |
 | `src/size.rs` | OS별 할당 크기 계산, 크기 표기 |

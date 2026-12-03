@@ -13,6 +13,7 @@ APP="target/release/bundle/Disk Sweeper.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/disk-sweeper "$APP/Contents/MacOS/disk-sweeper"
+cp assets/icon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,6 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Disk Sweeper</string>
   <key>CFBundleIdentifier</key><string>com.ximhear.disk-sweeper</string>
   <key>CFBundleExecutable</key><string>disk-sweeper</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
