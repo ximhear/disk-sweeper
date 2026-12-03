@@ -106,8 +106,6 @@ impl ScanCache {
 
     /// Removes one entry after it was deleted from disk and subtracts its size
     /// from every cached ancestor, so the UI updates without a rescan.
-    /// Groundwork for the upcoming delete feature.
-    #[allow(dead_code)]
     pub fn remove_entry(&self, path: &Path) {
         let mut map = self.map.lock().unwrap();
         map.retain(|k, _| !k.starts_with(path));

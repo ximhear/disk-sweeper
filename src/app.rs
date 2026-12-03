@@ -1,5 +1,6 @@
 //! The GPUI view: location list, folder list, status bar and vim-style keys.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use gpui::{
     div, prelude::*, px, relative, rgb, uniform_list,
 };
 
+use crate::ops::{self, DeleteMode};
 use crate::roots::{self, Root};
 use crate::scan::{Entry, EntryKind, ScanCache, ScanJob, default_skip_paths};
 use crate::size::{format_bytes, format_count};
@@ -66,8 +68,20 @@ actions!(
         Cancel,
         /// q
         Quit,
+        /// space / v
+        ToggleMark,
+        /// dd
+        DeleteToTrash,
+        /// D
+        DeletePermanently,
+        /// y / enter in the confirm dialog
+        ConfirmYes,
+        /// n / esc in the confirm dialog
+        ConfirmNo,
     ]
 );
+
+const CONFIRM_CONTEXT: &str = "DiskSweeperConfirm";
 
 pub fn bind_keys(cx: &mut App) {
     let c = Some(CONTEXT);
@@ -104,6 +118,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Cancel, c),
         KeyBinding::new("q", Quit, c),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("space", ToggleMark, c),
+        KeyBinding::new("v", ToggleMark, c),
+        KeyBinding::new("d d", DeleteToTrash, c),
+        KeyBinding::new("shift-d", DeletePermanently, c),
+        KeyBinding::new("y", ConfirmYes, Some(CONFIRM_CONTEXT)),
+        KeyBinding::new("enter", ConfirmYes, Some(CONFIRM_CONTEXT)),
+        KeyBinding::new("n", ConfirmNo, Some(CONFIRM_CONTEXT)),
+        KeyBinding::new("escape", ConfirmNo, Some(CONFIRM_CONTEXT)),
+        KeyBinding::new("q", ConfirmNo, Some(CONFIRM_CONTEXT)),
     ]);
 }
 
@@ -119,6 +142,10 @@ const HELP: &[(&str, &str)] = &[
     ("s", "sort by size / name"),
     ("~", "home folder"),
     ("?", "toggle this help"),
+    ("Space / v", "mark / unmark item"),
+    ("dd", "move selected or marked items to Trash"),
+    ("D", "delete permanently (asks twice)"),
+    ("Esc", "clear marks / close help"),
     ("q", "quit"),
 ];
 
@@ -194,6 +221,13 @@ impl Row {
     }
 }
 
+struct PendingDelete {
+    targets: Vec<Row>,
+    mode: DeleteMode,
+    /// Permanent delete asks twice; true after the first "y".
+    confirmed_once: bool,
+}
+
 pub struct DiskSweeper {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -213,6 +247,12 @@ pub struct DiskSweeper {
     follow: bool,
     show_help: bool,
     message: Option<SharedString>,
+    /// Items marked with Space/v in the current folder.
+    marked: HashSet<PathBuf>,
+    /// Delete waiting for confirmation.
+    confirm: Option<PendingDelete>,
+    /// Delete running in the background.
+    deleting: Option<Task<()>>,
     _ticker: Task<()>,
 }
 
@@ -251,6 +291,9 @@ impl DiskSweeper {
             follow: false,
             show_help: false,
             message: None,
+            marked: HashSet::new(),
+            confirm: None,
+            deleting: None,
             _ticker: ticker,
         };
         this.navigate(Location::Roots, None);
@@ -286,6 +329,8 @@ impl DiskSweeper {
 
         self.location = location;
         self.message = None;
+        self.marked.clear();
+        self.confirm = None;
         if let Location::Dir(path) = &self.location
             && self.cache.get(path).is_none()
             && self.job.is_none()
@@ -377,6 +422,9 @@ impl DiskSweeper {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
+        }
+        if self.deleting.is_none() {
+            self.message = None;
         }
         let old = self.selected;
         self.selected = ix.min(self.rows.len() - 1);
@@ -547,12 +595,279 @@ impl DiskSweeper {
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
         self.count = None;
-        self.show_help = false;
+        if self.show_help {
+            self.show_help = false;
+        } else {
+            self.marked.clear();
+        }
         cx.notify();
     }
 
     fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
+    }
+
+    // ---- delete ------------------------------------------------------------
+
+    fn toggle_mark(&mut self, _: &ToggleMark, _: &mut Window, cx: &mut Context<Self>) {
+        self.count = None;
+        if self.location == Location::Roots {
+            return;
+        }
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        if !self.marked.remove(&row.path) {
+            self.marked.insert(row.path.clone());
+        }
+        self.move_by(1, cx);
+        cx.notify();
+    }
+
+    fn delete_to_trash(&mut self, _: &DeleteToTrash, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_delete(DeleteMode::Trash, cx);
+    }
+
+    fn delete_permanently(
+        &mut self,
+        _: &DeletePermanently,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_delete(DeleteMode::Permanent, cx);
+    }
+
+    /// Collects the targets (marked items, else the selected one), checks
+    /// them and opens the confirm dialog.
+    fn request_delete(&mut self, mode: DeleteMode, cx: &mut Context<Self>) {
+        self.count = None;
+        if self.location == Location::Roots || self.deleting.is_some() {
+            return;
+        }
+        if self.job.is_some() {
+            self.message = Some("Wait for the scan to finish before deleting".into());
+            cx.notify();
+            return;
+        }
+        let targets: Vec<Row> = if self.marked.is_empty() {
+            self.rows.get(self.selected).cloned().into_iter().collect()
+        } else {
+            self.rows
+                .iter()
+                .filter(|r| self.marked.contains(&r.path))
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(err) = targets
+            .iter()
+            .find_map(|t| ops::check_deletable(&t.path).err())
+        {
+            self.message = Some(err.into());
+            cx.notify();
+            return;
+        }
+        self.confirm = Some(PendingDelete {
+            targets,
+            mode,
+            confirmed_once: false,
+        });
+        cx.notify();
+    }
+
+    fn confirm_no(&mut self, _: &ConfirmNo, _: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
+        cx.notify();
+    }
+
+    fn confirm_yes(&mut self, _: &ConfirmYes, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.confirm.as_mut() else {
+            return;
+        };
+        // Permanent delete needs a second confirmation.
+        if pending.mode == DeleteMode::Permanent && !pending.confirmed_once {
+            pending.confirmed_once = true;
+            cx.notify();
+            return;
+        }
+        let pending = self.confirm.take().unwrap();
+        // Ancestor scans could write back listings that still hold the
+        // deleted items; stop them (opening those folders rescans).
+        for job in self.background.drain(..) {
+            job.cancel();
+        }
+        let mode = pending.mode;
+        let paths: Vec<PathBuf> = pending.targets.iter().map(|t| t.path.clone()).collect();
+        self.message = Some(format!("Deleting {} item(s)…", paths.len()).into());
+        self.deleting = Some(cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|p| {
+                            let r = ops::delete(&p, mode);
+                            (p, r)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| this.finish_delete(pending, results, cx))
+                .ok();
+        }));
+        cx.notify();
+    }
+
+    fn finish_delete(
+        &mut self,
+        pending: PendingDelete,
+        results: Vec<(PathBuf, Result<(), String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.deleting = None;
+        let mut freed = 0;
+        let mut done = 0;
+        let mut first_error = None;
+        let mut failed = 0;
+        for (path, result) in &results {
+            match result {
+                Ok(()) => {
+                    done += 1;
+                    freed += pending
+                        .targets
+                        .iter()
+                        .find(|t| &t.path == path)
+                        .and_then(|t| t.size)
+                        .unwrap_or(0);
+                    self.cache.remove_entry(path);
+                    self.marked.remove(path);
+                }
+                Err(err) => {
+                    failed += 1;
+                    first_error.get_or_insert_with(|| err.clone());
+                    // A folder may be partly gone: its sizes are stale.
+                    if path.exists() {
+                        self.cache.invalidate(path);
+                    } else {
+                        self.cache.remove_entry(path);
+                    }
+                }
+            }
+        }
+        let verb = match pending.mode {
+            DeleteMode::Trash => "Moved to Trash",
+            DeleteMode::Permanent => "Deleted",
+        };
+        let mut msg = format!("{verb}: {} item(s), {}", done, format_bytes(freed));
+        if let Some(err) = first_error {
+            msg.push_str(&format!(" · {failed} failed: {err}"));
+        }
+
+        if let Some(dir) = self.current_dir().map(Path::to_path_buf)
+            && self.cache.get(&dir).is_none()
+        {
+            // The listing was invalidated by a failure: rescan it.
+            let selected = self.rows.get(self.selected).map(|r| r.path.clone());
+            self.navigate(Location::Dir(dir), selected);
+        } else {
+            self.refresh();
+        }
+        self.message = Some(msg.into());
+        cx.notify();
+    }
+
+    fn render_confirm(&self, pending: &PendingDelete, colors: &Colors) -> impl IntoElement {
+        const SHOWN: usize = 8;
+        let total: u64 = pending.targets.iter().filter_map(|t| t.size).sum();
+        let n = pending.targets.len();
+        let title = match (pending.mode, pending.confirmed_once) {
+            (DeleteMode::Trash, _) => format!("Move {n} item(s) to Trash?"),
+            (DeleteMode::Permanent, false) => format!("Permanently delete {n} item(s)?"),
+            (DeleteMode::Permanent, true) => "This cannot be undone. Really delete?".to_string(),
+        };
+        let hint = match (pending.mode, pending.confirmed_once) {
+            (DeleteMode::Permanent, false) => "y: continue · n / Esc: cancel",
+            (DeleteMode::Permanent, true) => "y: delete permanently · n / Esc: cancel",
+            _ => "y / Enter: move to Trash · n / Esc: cancel",
+        };
+        let danger = rgb(0xe5534b);
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(560.))
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if pending.mode == DeleteMode::Permanent {
+                        danger
+                    } else {
+                        colors.border
+                    })
+                    .bg(colors.background)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(pending.mode == DeleteMode::Permanent, |d| {
+                                d.text_color(danger)
+                            })
+                            .child(title),
+                    )
+                    .children(pending.targets.iter().take(SHOWN).map(|t| {
+                        let mut name = t.path.display().to_string();
+                        if t.kind.is_some_and(EntryKind::is_container) {
+                            name.push(std::path::MAIN_SEPARATOR);
+                        }
+                        let detail = match (t.size, t.items) {
+                            (Some(s), 0) => format_bytes(s),
+                            (Some(s), i) => {
+                                format!("{} · {} items", format_bytes(s), format_count(i))
+                            }
+                            (None, _) => String::new(),
+                        };
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(MONO)
+                                    .child(name),
+                            )
+                            .child(div().text_color(colors.disabled).child(detail))
+                    }))
+                    .when(n > SHOWN, |d| {
+                        d.child(
+                            div()
+                                .text_color(colors.disabled)
+                                .child(format!("… and {} more", n - SHOWN)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt_2()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(format!("Total {}", format_bytes(total))),
+                            )
+                            .child(div().text_color(colors.disabled).child(hint)),
+                    ),
+            )
     }
 
     /// Digits before a motion form a vim count ("5j", "12G").
@@ -586,6 +901,20 @@ impl DiskSweeper {
     }
 
     fn status_text(&self) -> SharedString {
+        if !self.marked.is_empty() {
+            let size: u64 = self
+                .rows
+                .iter()
+                .filter(|r| self.marked.contains(&r.path))
+                .filter_map(|r| r.size)
+                .sum();
+            return format!(
+                "{} marked · {} · dd: Trash · D: delete permanently · Esc: clear",
+                self.marked.len(),
+                format_bytes(size)
+            )
+            .into();
+        }
         if let Some(msg) = &self.message {
             return msg.clone();
         }
@@ -661,6 +990,7 @@ impl Render for DiskSweeper {
         let total: u64 = rows.iter().filter_map(|r| r.size).sum();
         let max = rows.iter().filter_map(|r| r.size).max().unwrap_or(0);
         let in_roots = self.location == Location::Roots;
+        let marked = Arc::new(self.marked.clone());
         let sort_label = match self.sort {
             SortBy::Size => "size ↓",
             SortBy::Name => "name",
@@ -675,6 +1005,7 @@ impl Render for DiskSweeper {
                     .map(|ix| {
                         let row = &rows[ix];
                         let is_sel = ix == selected;
+                        let is_marked = marked.contains(&row.path);
                         let share = match row.size {
                             Some(s) if total > 0 => s as f32 / total as f32,
                             _ => 0.,
@@ -738,6 +1069,13 @@ impl Render for DiskSweeper {
                             }))
                             .child(
                                 div()
+                                    .w(px(10.))
+                                    .text_color(rgb(0xd29922))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if is_marked { "*" } else { "" }),
+                            )
+                            .child(
+                                div()
                                     .w(px(110.))
                                     .h(px(10.))
                                     .rounded_sm()
@@ -792,7 +1130,11 @@ impl Render for DiskSweeper {
 
         div()
             .id("disk-sweeper")
-            .key_context(CONTEXT)
+            .key_context(if self.confirm.is_some() {
+                CONFIRM_CONTEXT
+            } else {
+                CONTEXT
+            })
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
@@ -813,6 +1155,11 @@ impl Render for DiskSweeper {
             .on_action(cx.listener(Self::toggle_help))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::toggle_mark))
+            .on_action(cx.listener(Self::delete_to_trash))
+            .on_action(cx.listener(Self::delete_permanently))
+            .on_action(cx.listener(Self::confirm_yes))
+            .on_action(cx.listener(Self::confirm_no))
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .relative()
@@ -878,8 +1225,11 @@ impl Render for DiskSweeper {
                             .text_color(colors.text)
                             .child(count_text),
                     )
-                    .child("j/k move · l open · h up · ? help"),
+                    .child("j/k move · l open · h up · dd delete · ? help"),
             )
             .when(self.show_help, |d| d.child(self.render_help(&colors)))
+            .when_some(self.confirm.as_ref(), |d, pending| {
+                d.child(self.render_confirm(pending, &colors))
+            })
     }
 }

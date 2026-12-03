@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod ops;
 mod roots;
 mod scan;
 mod size;
