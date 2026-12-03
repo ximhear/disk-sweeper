@@ -47,6 +47,15 @@ pub fn list_roots() -> Vec<Root> {
         })
         .unwrap_or_default();
 
+    // sysinfo only enumerates local volumes on Windows, so mapped network
+    // drives (and anything else with a drive letter) are added here.
+    #[cfg(windows)]
+    for root in windows_drives::list() {
+        if seen.insert(root.path.clone()) {
+            volumes.push(root);
+        }
+    }
+
     // The system root is always browsable, even if the disk query failed.
     let system_root = system_root();
     if !volumes.iter().any(|r| r.path == system_root) {
@@ -79,6 +88,74 @@ fn keep_mount(mount: &Path, fs: &str) -> bool {
             && !m.starts_with("/boot/efi");
     }
     true
+}
+
+#[cfg(windows)]
+mod windows_drives {
+    use super::Root;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    };
+
+    // From WinBase.h (DRIVE_* return values of GetDriveTypeW).
+    const DRIVE_UNKNOWN: u32 = 0;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+
+    /// A disconnected network drive can block for a long time; don't let
+    /// that freeze the location list.
+    const REMOTE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    pub fn list() -> Vec<Root> {
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u8)
+            .filter(|i| mask & (1 << i) != 0)
+            .filter_map(|i| {
+                let path = PathBuf::from(format!("{}:\\", (b'A' + i) as char));
+                let kind = unsafe { GetDriveTypeW(wide(&path).as_ptr()) };
+                if kind == DRIVE_UNKNOWN || kind == DRIVE_NO_ROOT_DIR {
+                    return None;
+                }
+                let remote = kind == DRIVE_REMOTE;
+                let space = if remote {
+                    let (tx, rx) = mpsc::channel();
+                    let p = path.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(free_space(&p));
+                    });
+                    rx.recv_timeout(REMOTE_TIMEOUT).ok().flatten()
+                } else {
+                    free_space(&path)
+                };
+                let mut label = path.display().to_string();
+                if remote {
+                    label.push_str(" (network)");
+                }
+                Some(Root {
+                    label,
+                    path,
+                    total: space.map(|s| s.0),
+                    available: space.map(|s| s.1),
+                })
+            })
+            .collect()
+    }
+
+    fn free_space(path: &std::path::Path) -> Option<(u64, u64)> {
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide(path).as_ptr(), &mut avail, &mut total, &mut free)
+        };
+        (ok != 0).then_some((total, avail))
+    }
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
 }
 
 fn system_root() -> PathBuf {

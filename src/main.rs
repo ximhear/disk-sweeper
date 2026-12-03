@@ -1,4 +1,6 @@
 //! Disk Sweeper: find what uses your disk, with vim-style navigation.
+// No console window on Windows (ignored on other platforms).
+#![windows_subsystem = "windows"]
 
 mod app;
 mod roots;

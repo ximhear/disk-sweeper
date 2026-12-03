@@ -5,7 +5,7 @@ Rust와 [GPUI](https://gpui-ce.github.io/)(Zed의 UI 프레임워크, 커뮤니�
 
 ## 기능
 
-- 시작 화면에 홈 폴더와 마운트된 드라이브/볼륨, 각 볼륨의 사용량과 여유 공간 표시
+- 시작 화면에 홈 폴더와 마운트된 드라이브/볼륨, 각 볼륨의 사용량과 여유 공간 표시 (Windows는 네트워크 드라이브 문자도 `(network)`로 표시)
 - 폴더를 열면 하위 항목을 **실제 디스크 점유 크기(할당 크기)** 순으로 정렬
   - macOS/Linux: `st_blocks × 512` (`du`와 같은 값)
   - Windows: `GetCompressedFileSizeW`를 클러스터 크기로 올림 (압축, 희소 파일, OneDrive 클라우드 전용 파일 반영)
@@ -39,6 +39,11 @@ Rust 1.95 이상이 필요합니다.
 cargo run --release
 ```
 
+### 터미널 창 없이 실행하기
+
+- **macOS**: `scripts/bundle-macos.sh`를 실행하면 `target/release/bundle/Disk Sweeper.app`이 만들어집니다. Finder에서 더블클릭하면 터미널 없이 열립니다. `scripts/bundle-macos.sh --install`은 `~/Applications`에 복사까지 합니다.
+- **Windows**: `cargo build --release` 후 `target\release\disk-sweeper.exe`를 더블클릭하면 콘솔 창 없이 앱 창만 뜹니다.
+
 Linux에서는 먼저 다음 패키지를 설치하세요 (Ubuntu 기준).
 
 ```sh
@@ -51,6 +56,7 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
 | 파일 | 역할 |
 | --- | --- |
 | `src/main.rs` | 앱 시작, 창 열기 |
+| `scripts/bundle-macos.sh` | macOS `.app` 번들 만들기 |
 | `src/app.rs` | GPUI 화면, 키 바인딩, 목록 렌더링 |
 | `src/scan.rs` | 백그라운드 스캔(`ScanJob`)과 스캔 캐시(`ScanCache`) |
 | `src/size.rs` | OS별 할당 크기 계산, 크기 표기 |
