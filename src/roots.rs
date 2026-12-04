@@ -71,6 +71,25 @@ pub fn list_roots() -> Vec<Root> {
     roots
 }
 
+/// Capacity and free space `(total, available)` of the volume holding `path`.
+pub fn volume_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows_drives::space_with_timeout(path)
+    }
+    #[cfg(not(windows))]
+    {
+        // The volume is the mount point that is the longest prefix of `path`.
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+        disks
+            .iter()
+            .filter(|d| path.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len())
+            .filter(|d| d.total_space() > 0)
+            .map(|d| (d.total_space(), d.available_space()))
+    }
+}
+
 fn keep_mount(mount: &Path, fs: &str) -> bool {
     let m = mount.to_string_lossy();
     if cfg!(target_os = "macos") {
@@ -122,12 +141,7 @@ mod windows_drives {
                 }
                 let remote = kind == DRIVE_REMOTE;
                 let space = if remote {
-                    let (tx, rx) = mpsc::channel();
-                    let p = path.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(free_space(&p));
-                    });
-                    rx.recv_timeout(REMOTE_TIMEOUT).ok().flatten()
+                    space_with_timeout(&path)
                 } else {
                     free_space(&path)
                 };
@@ -143,6 +157,16 @@ mod windows_drives {
                 })
             })
             .collect()
+    }
+
+    /// Free space of any folder; gives up on a network drive that hangs.
+    pub fn space_with_timeout(path: &std::path::Path) -> Option<(u64, u64)> {
+        let (tx, rx) = mpsc::channel();
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(free_space(&p));
+        });
+        rx.recv_timeout(REMOTE_TIMEOUT).ok().flatten()
     }
 
     fn free_space(path: &std::path::Path) -> Option<(u64, u64)> {
@@ -188,6 +212,13 @@ mod tests {
     fn lists_system_root() {
         let roots = list_roots();
         assert!(roots.iter().any(|r| r.path == system_root()));
+    }
+
+    #[test]
+    fn volume_of_home_has_space() {
+        let home = home_dir().unwrap();
+        let (total, free) = volume_space(&home).expect("volume space");
+        assert!(total > 0 && free <= total);
     }
 
     #[test]

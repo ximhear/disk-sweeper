@@ -247,6 +247,8 @@ pub struct DiskSweeper {
     follow: bool,
     show_help: bool,
     message: Option<SharedString>,
+    /// `(total, available)` of the volume holding the folder on screen.
+    volume: Option<(u64, u64)>,
     /// Items marked with Space/v in the current folder.
     marked: HashSet<PathBuf>,
     /// Delete waiting for confirmation.
@@ -291,6 +293,7 @@ impl DiskSweeper {
             follow: false,
             show_help: false,
             message: None,
+            volume: None,
             marked: HashSet::new(),
             confirm: None,
             deleting: None,
@@ -328,6 +331,7 @@ impl DiskSweeper {
         });
 
         self.location = location;
+        self.update_volume();
         self.message = None;
         self.marked.clear();
         self.confirm = None;
@@ -349,6 +353,13 @@ impl DiskSweeper {
             .unwrap_or(0);
         self.scroll
             .scroll_to_item_strict(self.selected, ScrollStrategy::Center);
+    }
+
+    fn update_volume(&mut self) {
+        self.volume = match &self.location {
+            Location::Dir(path) => roots::volume_space(path),
+            Location::Roots => None,
+        };
     }
 
     /// Rebuilds the rows from the cache or the running scan, keeping the
@@ -759,6 +770,7 @@ impl DiskSweeper {
             DeleteMode::Trash => "Moved to Trash",
             DeleteMode::Permanent => "Deleted",
         };
+        self.update_volume();
         let mut msg = format!("{verb}: {} item(s), {}", done, format_bytes(freed));
         if let Some(err) = first_error {
             msg.push_str(&format!(" · {failed} failed: {err}"));
@@ -1190,7 +1202,37 @@ impl Render for DiskSweeper {
                             .text_ellipsis()
                             .font_family(MONO)
                             .child(self.header_text()),
-                    ),
+                    )
+                    .when_some(self.volume, |d, (total, free)| {
+                        let used = total.saturating_sub(free) as f32 / total as f32;
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_none()
+                                .text_color(colors.disabled)
+                                .child(
+                                    div()
+                                        .w(px(80.))
+                                        .h(px(6.))
+                                        .rounded_sm()
+                                        .bg(colors.border)
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded_sm()
+                                                .w(relative(used))
+                                                .bg(bar_color(used)),
+                                        ),
+                                )
+                                .child(format!(
+                                    "{} free of {}",
+                                    format_bytes(free),
+                                    format_bytes(total)
+                                )),
+                        )
+                    }),
             )
             .child(list)
             .when(self.rows.is_empty(), |d| {
